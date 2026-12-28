@@ -27,7 +27,7 @@ class VideoRequest(BaseModel):
     # None = auto: 6.0 with the 4-step Turbo LoRA, 12.0 with the base model.
     flow_shift: float | None = None
     audio_flow_shift: float = 3.0
-    # Use the LightX2V MiniMax-H3 Turbo LoRA (4-step, shift 6) when its file is present.
+    # Use the LightX2V Turbo checkpoint or apply the matching adapter at runtime.
     speed_lora: bool = True
     seed: int | None = None
     conditions: list[Condition] = Field(default_factory=list)

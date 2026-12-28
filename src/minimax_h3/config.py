@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import shutil
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,10 +19,42 @@ class Settings:
     server_port: int = 8767
     gpu_uuid: str = ""
     token: str = ""
-    # False (default): stop sd-server after every job so GPU VRAM and the
-    # ~41 GiB of pinned system RAM are freed for other workloads. True: keep
-    # the server warm between jobs until `minimax-h3 unload` or service stop.
+    # Stop sd-server after each job unless warm reuse is enabled.
     keep_warm: bool = False
+    sd_server_path: str | None = None
+    memory_profile: str = "streamed"
+    strict_residency: bool = False
+    models_dir: str | None = None
+    diffusion_models: dict[str, str] = field(default_factory=dict)
+    turbo_diffusion_models: dict[str, str] = field(default_factory=dict)
+    text_encoder_model: str | None = None
+    video_vae_model: str | None = None
+    vae_temporal_overlap: int | None = None
+    diffusion_attention: str = "auto"
+    attention_chunk_gib: float | None = None
+    reuse_cuda_buffers: bool | None = None
+
+    def __post_init__(self):
+        if self.memory_profile not in {"streamed", "resident"}:
+            raise ValueError("memory_profile must be streamed or resident")
+        if self.strict_residency and self.memory_profile != "resident":
+            raise ValueError("strict_residency requires the resident memory profile")
+        if self.diffusion_attention not in {"auto", "flash", "sage", "sol"}:
+            raise ValueError("diffusion_attention must be auto, flash, sage or sol")
+        if self.vae_temporal_overlap is not None and (
+            type(self.vae_temporal_overlap) is not int or self.vae_temporal_overlap < 0
+        ):
+            raise ValueError("vae_temporal_overlap must be a nonnegative integer")
+        if self.attention_chunk_gib is not None and (
+            not math.isfinite(self.attention_chunk_gib) or self.attention_chunk_gib < 0
+        ):
+            raise ValueError("attention_chunk_gib must be a finite, nonnegative number")
+        for mapping in (self.diffusion_models, self.turbo_diffusion_models):
+            if not isinstance(mapping, dict) or any(
+                family not in {"fl2va", "ref2va"} or not isinstance(path, str) or not path.strip()
+                for family, path in mapping.items()
+            ):
+                raise ValueError("Model overrides must map fl2va or ref2va to a checkpoint path")
 
     @property
     def url(self) -> str:
@@ -127,13 +160,14 @@ def load_settings() -> Settings:
 
 
 def select_gpu(settings: Settings):
-    """Call before running sd-cli; never silently use another GPU."""
+    """Validate and pin the dedicated GPU before starting a native process."""
     matches = [g for g in gpu_inventory() if g["uuid"] == settings.gpu_uuid]
     if len(matches) != 1 or "RTX 3060" not in matches[0]["name"]:
         raise RuntimeError("Configured RTX 3060 UUID is unavailable. Run minimax-h3 doctor.")
     os.environ["CUDA_VISIBLE_DEVICES"] = settings.gpu_uuid
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    return matches[0]
 
 
 def sd_cli_binary() -> str | None:
@@ -143,7 +177,10 @@ def sd_cli_binary() -> str | None:
     return shutil.which("sd-cli")
 
 
-def sd_server_binary() -> str | None:
+def sd_server_binary(override: str | None = None) -> str | None:
+    if override:
+        candidate = ROOT / override
+        return str(candidate) if candidate.is_file() else None
     vendored = ROOT / "vendor" / "sd-cpp" / ("sd-server.exe" if os.name == "nt" else "sd-server")
     if vendored.is_file():
         return str(vendored)

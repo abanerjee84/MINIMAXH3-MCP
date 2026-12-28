@@ -183,43 +183,41 @@ def stop_orphan_server(home: Path) -> bool:
 class SdCppBackend:
     """`sd-server` supervisor for MiniMax-H3 on the RTX 3060.
 
-    Each job runs through one `sd-server` process (stable-diffusion.cpp's
-    native async API: `POST /sdcpp/v1/vid_gen`, polled for real stage
-    progress, cancellable). With `--offload-to-cpu` the ~41 GiB weight set
-    streams from system RAM through the 12 GiB card per layer.
-
-    By default (`Settings.keep_warm = False`) the server is stopped as soon as
-    the job ends, so GPU VRAM and the pinned system RAM are freed after every
-    run for other workloads (e.g. an LLM on the other GPU plus RAM). Set
-    `keep_warm: true` in `data/config.json` to keep the process alive between
-    jobs (next clip starts in ~3 min instead of ~15 min; ~41 GiB RAM stays
-    pinned until `minimax-h3 unload` or service stop).
+    Uses the native async video API for generation, progress and cancellation.
+    Warm reuse requires the same model family and checkpoint.
     """
 
     def __init__(self, settings: Settings):
         self.settings = settings
         self._process: subprocess.Popen | None = None
         self._family: str | None = None
+        self._diffusion: Path | None = None
         self._native_job_id: str | None = None
         self._lock = threading.RLock()
 
     # ---- paths ---------------------------------------------------------
+    def models_dir(self) -> Path:
+        return self.settings.home / (self.settings.models_dir or "models")
+
+    def _checkpoint(self, path: str) -> Path:
+        return self.models_dir() / path
+
     def _model_paths(self, family: str) -> dict[str, Path]:
-        root = self.settings.home / "models"
-        model = (
-            root / "diffusion_models" / "minimax_h3_ref2va-Q4_K_M.gguf"
-            if family == "ref2va"
-            else root / "diffusion_models" / "minimax_h3_fl2va-Q4_K_M.gguf"
-        )
         return {
-            "diffusion": model,
-            "vae": root / "vae" / "minimax_h3_video_vae_fp16.safetensors",
-            "audio_vae": root / "vae" / "minimax_h3_audio_vae_fp32.safetensors",
-            "llm": root / "text_encoders" / "qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
+            "diffusion": self._checkpoint(self.settings.diffusion_models.get(
+                family, f"diffusion_models/minimax_h3_{family}-Q4_K_M.gguf",
+            )),
+            "vae": self._checkpoint(
+                self.settings.video_vae_model or "vae/minimax_h3_video_vae_fp16.safetensors",
+            ),
+            "audio_vae": self._checkpoint("vae/minimax_h3_audio_vae_fp32.safetensors"),
+            "llm": self._checkpoint(
+                self.settings.text_encoder_model or "text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
+            ),
         }
 
     def lora_dir(self) -> Path:
-        return self.settings.home / "models" / "loras"
+        return self.models_dir() / "loras"
 
     def log_path(self) -> Path:
         return self.settings.home / "sd-server.log"
@@ -233,13 +231,18 @@ class SdCppBackend:
 
     # ---- requests ------------------------------------------------------
     def resolve_plan(self, req: VideoRequest) -> dict:
-        """Pick LoRA, step count and flow shift; explicit request values win."""
-        lora = self.speed_lora_path(req.task) if req.speed_lora else None
+        """Select the checkpoint and Turbo schedule for the request."""
+        family = model_family(req.task)
+        merged = self.settings.turbo_diffusion_models.get(family) if req.speed_lora else None
+        lora = self.speed_lora_path(req.task) if req.speed_lora and not merged else None
+        turbo = bool(merged or lora)
         return {
+            "diffusion": self._checkpoint(merged) if merged else self._model_paths(family)["diffusion"],
             "lora": lora,
-            "steps": req.num_inference_steps if req.num_inference_steps is not None else (TURBO_STEPS if lora else BASE_STEPS),
+            "turbo": turbo,
+            "steps": req.num_inference_steps if req.num_inference_steps is not None else (TURBO_STEPS if turbo else BASE_STEPS),
             "flow_shift": (req.flow_shift if req.flow_shift is not None
-                           else (TURBO_FLOW_SHIFT if lora else BASE_FLOW_SHIFT)),
+                           else (TURBO_FLOW_SHIFT if turbo else BASE_FLOW_SHIFT)),
         }
 
     def _job_body(self, req: VideoRequest, plan: dict, width: int, height: int) -> dict:
@@ -281,20 +284,19 @@ class SdCppBackend:
                 body["ref_videos"] = videos
         return body
 
-    def _server_argv(self, family: str) -> list[str]:
+    def _server_argv(self, family: str, diffusion: Path | None = None) -> list[str]:
         paths = self._model_paths(family)
         argv = [
-            sd_server_binary() or "sd-server",
+            sd_server_binary(self.settings.sd_server_path) or "sd-server",
             "--listen-ip", "127.0.0.1",
             "--listen-port", str(self.settings.server_port),
-            "--diffusion-model", str(paths["diffusion"]),
+            "--diffusion-model", str(diffusion or paths["diffusion"]),
             "--vae", str(paths["vae"]),
             "--audio-vae", str(paths["audio_vae"]),
             "--llm", str(paths["llm"]),
             "--lora-model-dir", str(self.lora_dir()),
-            "--model-dir", str(self.settings.home / "models"),
+            "--model-dir", str(self.models_dir()),
             "--output-dir", str(self.settings.home / "outputs"),
-            "--offload-to-cpu",
             "--rng", "cpu",
             "--cfg-scale", "1.0",
             "--sampling-method", "euler",
@@ -303,6 +305,27 @@ class SdCppBackend:
             "--fps", "24",
             "--weight-residency-ttl", "-1",
         ]
+        if self.settings.memory_profile == "resident":
+            strict = self.settings.strict_residency
+            argv += [
+                "--backend", "cuda0,te=cpu" if strict else "cuda0",
+                "--params-backend", "disk,te=cpu,diffusion=cuda0" if strict else "disk,diffusion=cuda0",
+                "--max-vram", "11",
+                "--max-ram", "19" if strict else "14",
+                "--mmap",
+                "--log-level", "verbose",
+            ]
+            if strict:
+                argv += ["--segmented-compute", "off", "--threads", "4"]
+        else:
+            argv.append("--offload-to-cpu")
+        if self.settings.diffusion_attention != "auto":
+            argv += ["--attn-type", f"diffusion={self.settings.diffusion_attention}"]
+        if self.settings.attention_chunk_gib is not None:
+            argv += ["--model-args", f"minimax_h3_attn_chunk_budget={self.settings.attention_chunk_gib:g}"]
+        if self.settings.vae_temporal_overlap is not None:
+            argv += ["--temporal-tiling", "--extra-tiling-args",
+                     f"temporal_tile_overlap={self.settings.vae_temporal_overlap}"]
         if self.settings.token:
             argv += ["--api-key", self.settings.token]
         return argv
@@ -349,6 +372,7 @@ class SdCppBackend:
                 process.wait(timeout=10)
         self._process = None
         self._family = None
+        self._diffusion = None
         self._clear_pid()
 
     def unload(self) -> dict:
@@ -370,17 +394,27 @@ class SdCppBackend:
                 pass
         self.unload()
 
-    def _start_locked(self, family: str) -> None:
+    def _start_locked(self, family: str, diffusion: Path) -> None:
+        device = select_gpu(self.settings)
+        paths = self._model_paths(family)
+        paths["diffusion"] = diffusion
+        missing = [str(path) for path in paths.values() if not path.is_file()]
+        if missing:
+            raise RuntimeError(f"Missing model files: {', '.join(missing)}")
+        if (self.settings.memory_profile == "resident"
+                and diffusion.stat().st_size >= int(device["total_mib"]) * 1024**2):
+            raise RuntimeError(f"Diffusion checkpoint exceeds RTX 3060 VRAM: {diffusion}")
         self._stop_locked()
         stop_orphan_server(self.settings.home)
-        paths = self._model_paths(family)
-        if not paths["diffusion"].is_file():
-            raise RuntimeError(f"Missing {family} diffusion model: {paths['diffusion']}")
-        if not sd_server_binary():
+        if not sd_server_binary(self.settings.sd_server_path):
             raise RuntimeError("sd-server binary not found; run minimax-h3 doctor")
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = self.settings.gpu_uuid
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        if self.settings.memory_profile == "resident":
+            env.pop("GGML_CUDA_ENABLE_UNIFIED_MEMORY", None)
+        if self.settings.reuse_cuda_buffers is not None:
+            env["GGML_CUDA_REUSE_BUFFERS"] = "1" if self.settings.reuse_cuda_buffers else "0"
         ffmpeg = ffmpeg_binary()
         if ffmpeg:
             env["SD_FFMPEG_PATH"] = ffmpeg
@@ -389,11 +423,12 @@ class SdCppBackend:
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
         with log_path.open("ab") as log:
             self._process = subprocess.Popen(
-                self._server_argv(family), env=env, stdin=subprocess.DEVNULL,
+                self._server_argv(family, diffusion), env=env, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=log, cwd=self.settings.home, creationflags=flags,
                 start_new_session=os.name != "nt",
             )
         self._family = family
+        self._diffusion = diffusion
         self._write_pid()
         deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
@@ -401,6 +436,7 @@ class SdCppBackend:
                 errors = "; ".join(log_error_lines(log_path))
                 self._process = None
                 self._family = None
+                self._diffusion = None
                 self._clear_pid()
                 raise RuntimeError(f"sd-server exited during startup: {errors or 'see ' + str(log_path)}")
             if self.server_healthy():
@@ -409,20 +445,27 @@ class SdCppBackend:
         self._stop_locked()
         raise RuntimeError(f"sd-server did not become ready; see {log_path}")
 
-    def ensure_server(self, family: str) -> None:
-        """Start sd-server for `family` unless it is already warm for it."""
+    def ensure_server(self, family: str, diffusion: Path) -> None:
+        """Start sd-server unless it is already warm for this checkpoint."""
         with self._lock:
             running = self._process is not None and self._process.poll() is None
-            if running and self._family == family and self.server_healthy():
+            if running and (self._family, self._diffusion) == (family, diffusion) and self.server_healthy():
                 return
-            self._start_locked(family)
+            self._start_locked(family, diffusion)
 
     # ---- health --------------------------------------------------------
     def readiness(self) -> dict:
-        binary = sd_server_binary()
-        gpu = next((g for g in gpu_inventory() if g["uuid"] == self.settings.gpu_uuid), None)
+        binary = sd_server_binary(self.settings.sd_server_path)
+        gpu = next((g for g in gpu_inventory()
+                    if g["uuid"] == self.settings.gpu_uuid and "RTX 3060" in g["name"]), None)
         weights = self._model_paths("fl2va")
+        configured = {
+            self._checkpoint(model)
+            for models in (self.settings.diffusion_models, self.settings.turbo_diffusion_models)
+            for model in models.values()
+        }
         missing = [str(p) for p in weights.values() if not p.is_file()]
+        missing.extend(str(p) for p in sorted(configured - set(weights.values())) if not p.is_file())
         ram = ram_free_gib()
         ffmpeg = ffmpeg_binary()
         loras = {
@@ -438,6 +481,12 @@ class SdCppBackend:
             "ram_free_gib": ram,
             "missing_weights": missing,
             "speed_lora": loras,
+            "memory_profile": self.settings.memory_profile,
+            "strict_residency": self.settings.strict_residency,
+            "turbo_diffusion_models": {
+                family: str(self._checkpoint(path))
+                for family, path in self.settings.turbo_diffusion_models.items()
+            },
             "server": self.server_status(),
             "ready": bool(binary and ffmpeg and gpu and not missing and (ram is None or ram >= 16.0)),
         }
@@ -453,7 +502,6 @@ class SdCppBackend:
                 self.unload()
 
     def _generate(self, req: VideoRequest, job_id: str, progress, cancel):
-        select_gpu(self.settings)
         plan = self.resolve_plan(req)
         family = model_family(req.task)
         out_dir = self.settings.home / "outputs"
@@ -462,11 +510,12 @@ class SdCppBackend:
         first = next((local_path(c.uri) for c in req.conditions if c.frame_index == 0), None)
         width, height = dimensions_for(req.short_edge, req.aspect_ratio, first)
         progress("loading", 5)
-        self.ensure_server(family)
+        self.ensure_server(family, plan["diffusion"])
         body = self._job_body(req, plan, width, height)
         started = time.monotonic()
         samples: list[tuple[float, float]] = []
         max_temp: float | None = None
+        peak_vram: float | None = None
         last_sample = 0.0
         log_path = self.log_path()
         with self._http(timeout=60.0) as http:
@@ -497,6 +546,8 @@ class SdCppBackend:
                                 max_temp = max(max_temp or 0.0, sample["temp_c"])
                             if sample["power_w"] is not None:
                                 samples.append((now, sample["power_w"]))
+                            if sample["vram_mib"] is not None:
+                                peak_vram = max(peak_vram or 0.0, sample["vram_mib"])
                     if status in TERMINAL_NATIVE:
                         break
                     if now >= deadline:
@@ -554,7 +605,7 @@ class SdCppBackend:
             "fps": int(result.get("fps") or 24),
             "num_inference_steps": plan["steps"],
             "flow_shift": plan["flow_shift"],
-            "speed_lora": plan["lora"].name if plan["lora"] is not None else None,
+            "speed_lora": TURBO_LORA_FILES[family] if plan["turbo"] else None,
             "seed": req.seed if req.seed is not None else 1101,
             "task": req.task,
             "bytes": out_path.stat().st_size,
@@ -562,5 +613,6 @@ class SdCppBackend:
             "avg_gpu_power_w": avg_power,
             "gpu_energy_wh": energy_wh,
             "max_gpu_temp_c": max_temp,
+            "peak_gpu_vram_mib": peak_vram,
             "backend": "sd-server",
         }

@@ -1,6 +1,7 @@
 import base64
 import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -120,6 +121,71 @@ def test_explicit_steps_and_flow_shift_override_turbo(tmp_path):
     assert body["lora"]
 
 
+def test_merged_turbo_selects_checkpoint_without_a_runtime_adapter(tmp_path):
+    lora = _install_lora(tmp_path)
+    base = "diffusion_models/fl2va-q2.gguf"
+    merged = "diffusion_models/fl2va-turbo-q2.gguf"
+    backend = SdCppBackend(Settings(
+        home=tmp_path, diffusion_models={"fl2va": base}, turbo_diffusion_models={"fl2va": merged},
+    ))
+    req = VideoRequest(prompt="a cat")
+    plan = backend.resolve_plan(req)
+    assert plan["diffusion"] == tmp_path / "models" / merged
+    assert (plan["steps"], plan["flow_shift"]) == (TURBO_STEPS, TURBO_FLOW_SHIFT)
+    assert backend._job_body(req, plan, 864, 480)["lora"] == []
+    base_plan = backend.resolve_plan(VideoRequest(prompt="a cat", speed_lora=False))
+    assert base_plan["diffusion"] == tmp_path / "models" / base
+    assert (base_plan["steps"], base_plan["flow_shift"]) == (BASE_STEPS, BASE_FLOW_SHIFT)
+    assert lora.is_file()
+
+
+def test_resident_argv_uses_single_cuda_device_and_managed_ram(tmp_path):
+    settings = Settings(home=tmp_path, memory_profile="resident", diffusion_attention="sol")
+    backend = SdCppBackend(settings)
+    argv = backend._server_argv("fl2va", tmp_path / "q2.gguf")
+    assert argv[argv.index("--diffusion-model") + 1] == str(tmp_path / "q2.gguf")
+    assert argv[argv.index("--backend") + 1] == "cuda0"
+    assert argv[argv.index("--params-backend") + 1] == "disk,diffusion=cuda0"
+    assert argv[argv.index("--attn-type") + 1] == "diffusion=sol"
+    assert argv[argv.index("--max-vram") + 1] == "11"
+    assert float(argv[argv.index("--max-ram") + 1]) < 20
+    assert "--offload-to-cpu" not in argv
+
+
+def test_strict_residency_runs_encoder_on_cpu_and_disables_graph_segmentation(tmp_path):
+    alternate = tmp_path / "sd-server.exe"
+    alternate.touch()
+    backend = SdCppBackend(Settings(
+        home=tmp_path, memory_profile="resident", strict_residency=True,
+        sd_server_path=str(alternate), vae_temporal_overlap=0,
+    ))
+    argv = backend._server_argv("fl2va")
+    assert argv[0] == str(alternate)
+    assert argv[argv.index("--backend") + 1] == "cuda0,te=cpu"
+    assert argv[argv.index("--params-backend") + 1] == "disk,te=cpu,diffusion=cuda0"
+    assert argv[argv.index("--segmented-compute") + 1] == "off"
+    assert float(argv[argv.index("--max-ram") + 1]) < 20
+    assert "--temporal-tiling" in argv
+    assert argv[argv.index("--extra-tiling-args") + 1] == "temporal_tile_overlap=0"
+
+
+def test_warm_server_switches_between_base_and_merged_checkpoint(tmp_path, monkeypatch):
+    backend = SdCppBackend(Settings(home=tmp_path, keep_warm=True))
+    base = tmp_path / "base.gguf"
+    merged = tmp_path / "turbo.gguf"
+    backend._process = Mock()
+    backend._process.poll.return_value = None
+    backend._family = "fl2va"
+    backend._diffusion = base
+    monkeypatch.setattr(backend, "server_healthy", lambda: True)
+    start = Mock()
+    monkeypatch.setattr(backend, "_start_locked", start)
+    backend.ensure_server("fl2va", base)
+    start.assert_not_called()
+    backend.ensure_server("fl2va", merged)
+    start.assert_called_once_with("fl2va", merged)
+
+
 def test_ref2va_uses_its_own_lora_file_and_ref_images(tmp_path):
     lora = _install_lora(tmp_path, "ref2va")
     ref = tmp_path / "ref.png"
@@ -186,8 +252,7 @@ def test_map_progress():
 def test_generate_unloads_after_every_job_by_default(tmp_path, monkeypatch):
     backend = SdCppBackend(Settings(home=tmp_path))
     calls = []
-    monkeypatch.setattr("minimax_h3.backend.select_gpu", lambda settings: None)
-    monkeypatch.setattr(backend, "ensure_server", lambda family: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(backend, "ensure_server", Mock(side_effect=RuntimeError("boom")))
     monkeypatch.setattr(backend, "unload", lambda: calls.append("unload"))
 
     def progress(stage, pct):
@@ -201,8 +266,7 @@ def test_generate_unloads_after_every_job_by_default(tmp_path, monkeypatch):
 def test_generate_keeps_server_when_keep_warm(tmp_path, monkeypatch):
     backend = SdCppBackend(Settings(home=tmp_path, keep_warm=True))
     calls = []
-    monkeypatch.setattr("minimax_h3.backend.select_gpu", lambda settings: None)
-    monkeypatch.setattr(backend, "ensure_server", lambda family: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(backend, "ensure_server", Mock(side_effect=RuntimeError("boom")))
     monkeypatch.setattr(backend, "unload", lambda: calls.append("unload"))
     with pytest.raises(RuntimeError):
         backend.generate(VideoRequest.model_validate({"prompt": "x"}), "job1", lambda *a: None, threading.Event())

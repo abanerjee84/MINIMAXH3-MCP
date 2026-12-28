@@ -1,11 +1,11 @@
 # MiniMax-H3 local (sd.cpp, RTX 3060)
 
 Standalone local MiniMax-H3 video-and-audio generation for a 12 GiB RTX 3060
-plus system RAM. No SGLang, no ComfyUI, no Linux: inference runs through
-`sd-server` (stable-diffusion.cpp's native async API) with `--offload-to-cpu`,
-which streams the GGUF weights from RAM into VRAM per layer. One `sd-server`
-process is started per job and stopped when the job ends, so GPU memory and the
-pinned system RAM are always free between runs.
+plus system RAM. Inference runs through stable-diffusion.cpp's native async
+`sd-server` API. The default profile streams the full Q4 checkpoint. The
+optional resident profile gives the DiT priority on the RTX 3060 and uses
+disk-backed weights for the text encoder and VAEs. The service releases the
+native process after each job by default.
 
 ## Layout
 
@@ -26,9 +26,146 @@ Download each file with Free Download Manager, then move it into place:
 | `minimax_h3_video_vae_fp16.safetensors` (5.2 GB) | https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors | `data/models/vae/` |
 | `minimax_h3_audio_vae_fp32.safetensors` (0.6 GB) | https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors | `data/models/vae/` |
 
-The pruned FL2VA GGUF (11.4 GB, `minimax_h3_fl2va-Q4_K_M-...`) is also
+The pruned FL2VA GGUF (11.4 GB, `minimax_h3_fl2va_pruned-Q4_K_M.gguf`) is also
 available in the same repo; the full 18.8 GB variant is used by default.
 Run `minimax-h3 doctor` — it lists any missing weights.
+
+## 480p residency experiments
+
+Use the FL2VA pruned checkpoints for both `generate` and `fl2va`. The
+[Unsloth FL2VA checkpoints](https://huggingface.co/unsloth/MiniMax-H3-GGUF/tree/main)
+include `minimax_h3_fl2va_pruned-Q2_K.gguf` (6.72 GB) and
+`minimax_h3_fl2va_pruned-Q3_K.gguf` (8.76 GB). Q3 leaves less VRAM for
+sampling workspace. Ref2VA needs a separate checkpoint and adapter.
+
+With the Q2 checkpoint in `data/models/diffusion_models`, add these fields to
+the existing `data/config.json` and restart the service.
+
+```json
+{
+  "memory_profile": "resident",
+  "diffusion_models": {
+    "fl2va": "diffusion_models/minimax_h3_fl2va_pruned-Q2_K.gguf"
+  },
+  "diffusion_attention": "auto",
+  "keep_warm": true
+}
+```
+
+The profile uses memory-mapped files, an 11 GiB managed CUDA budget and a
+14 GiB managed-weight RAM budget. Temporary host buffers and OS file cache
+sit outside the RAM budget. Native graph segmentation is available when a
+graph exceeds device memory. Check the `minimax_h3 compute buffer size` messages in
+`sd-server.log` and a CUDA transfer trace to verify actual residency. The
+video process sees only the configured RTX 3060 UUID.
+
+Optional `text_encoder_model` and `video_vae_model` settings select other
+component checkpoints. Paths are relative to `data/models` unless absolute or
+an alternate `models_dir` is configured. `diffusion_attention` can be
+`auto`, `flash`, `sage` or `sol`. Sol uses approximate attention and can
+change output for the same seed. `attention_chunk_gib` controls attention-head
+grouping. [Native H3 runtime options](https://github.com/leejet/stable-diffusion.cpp/blob/0a45f1e/docs/models/minimax_h3.md).
+
+```powershell
+python scripts/benchmark-480p.py --diffusion diffusion_models/minimax_h3_fl2va_pruned-Q2_K.gguf
+```
+
+The isolated benchmark generates two 864 × 480 clips with 124 frames on one
+native process. Its JSON report, server log and videos go under
+`data/benchmarks/`. The cold run uses a fresh server process and the warm run
+uses a new prompt by default. `--same-prompt` measures conditioning-cache reuse.
+Use `--cold-only` for a single checkpoint comparison.
+
+These RTX 3060 runs used four Turbo steps and the Sol INT8 video VAE.
+
+| FL2VA checkpoint | Cold | Warm, new prompt | Sampling per step, cold |
+|---|---:|---:|---:|
+| Pruned Q2_K with runtime LoRA | 193.7 s | 180.6 s | 38.9 s |
+| Pruned Q3_K with runtime LoRA | 163.3 s | — | 34.3 s |
+| Pruned Q2_K with offline Turbo merge | 151.0 s | 151.0 s | 30.8 s |
+| Merged Q2_K with strict residency | 155.4 s | — | 31.6 s |
+| Merged Q3_K with Q2_K gate/up projections | 143.1 s | — | 28.2 s |
+| Merged Q2_K, strict cuBLAS, zero VAE overlap | 118.5 s | 117.3 s | 24.4 s |
+
+The merged Q2 trace measured 13.3 GiB peak CUDA-pinned host memory and
+recorded host-to-device traffic after the first step. Pruned Q3 with the
+runtime adapter produced the cleanest sample. Both Q2 variants showed
+streaking, and the mixed-precision re-quantization showed block artifacts.
+
+For enforced residency, set `strict_residency` to `true` with
+`memory_profile` set to `resident`. This runs the text encoder on CPU
+with a 19 GiB managed-weight RAM budget and disables CUDA graph
+segmentation. The DiT graph must fit on the RTX 3060. With the merged Q2
+checkpoint, `diffusion_attention` set to `sol`,
+`attention_chunk_gib` set to `0.03125`, and `reuse_cuda_buffers` set to
+`false`, the strict run logged zero DiT weight evictions after the
+initial upload. CUDA recorded about 6 MiB of host-to-device inputs per
+later step and about 14 MiB peak CUDA-pinned host memory. This excludes
+pageable and memory-mapped host memory. The video VAE used temporal tiling.
+
+The optional cuBLAS build uses the same GGML revision as sd.cpp commit
+`0a45f1e` and targets the RTX 3060's SM 8.6. It requires the CUDA 13 toolkit,
+CMake, Ninja, and Visual Studio C++ Build Tools. The build creates a separate
+native bundle under `vendor/sd-cpp-cublas-sm86`.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build-cublas-backend.ps1
+python scripts/benchmark-480p.py --sd-server vendor/sd-cpp-cublas-sm86/sd-server.exe `
+  --merged diffusion_models/minimax_h3_fl2va_pruned-turbo-Q2_K.gguf `
+  --vae vae/minimax_h3_sol_vae_int8_convrot.safetensors --strict-residency `
+  --attention sol --attention-chunk-gib 0.03125 --disable-cuda-buffer-reuse `
+  --vae-temporal-overlap 0
+```
+
+The strict cuBLAS run loaded the DiT once per clip. CUDA captured no
+subsequent weight-sized transfers and measured 13.9 MiB peak explicitly
+pinned host memory. Zero temporal VAE overlap reduced seven decode windows
+to four and can make tile boundaries visible.
+
+These settings reproduce the speed experiment through the existing service
+interfaces. The Q2 pilot showed visible streaking.
+
+```json
+{
+  "keep_warm": true,
+  "sd_server_path": "vendor/sd-cpp-cublas-sm86/sd-server.exe",
+  "memory_profile": "resident",
+  "strict_residency": true,
+  "diffusion_models": {
+    "fl2va": "diffusion_models/minimax_h3_fl2va_pruned-Q2_K.gguf"
+  },
+  "turbo_diffusion_models": {
+    "fl2va": "diffusion_models/minimax_h3_fl2va_pruned-turbo-Q2_K.gguf"
+  },
+  "video_vae_model": "vae/minimax_h3_sol_vae_int8_convrot.safetensors",
+  "diffusion_attention": "sol",
+  "attention_chunk_gib": 0.03125,
+  "reuse_cuda_buffers": false,
+  "vae_temporal_overlap": 0
+}
+```
+
+### Merge Turbo weights offline
+
+Use the matching [pruned BF16 base](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/diffusion_models)
+for a single quantization pass.
+
+```powershell
+python -m pip install -e ".[merge]"
+python scripts/merge-turbo.py `
+  --base data/models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors `
+  --adapter data/models/loras/minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors `
+  --quant Q2_K `
+  --output data/models/diffusion_models/minimax_h3_fl2va_pruned-turbo-Q2_K.gguf
+```
+
+Set `turbo_diffusion_models.fl2va` to the merged checkpoint path relative to
+the models directory. Default requests use that checkpoint with the
+four-step, shift-6 recipe and no runtime adapter. `--no-speed-lora` selects
+the unmerged checkpoint and base schedule. The offline tool also accepts an
+already-quantized pruned GGUF, which adds another lossy quantization pass.
+Use `--mlp-fc1-quant Q2_K` with `--quant Q3_K` to test Q2 only on the
+MLP gate/up weights.
 
 ## CLI
 
@@ -87,7 +224,7 @@ and `fl2va` (FL2VA transformer) and a separate file applies to `ref2va`.
 
 Source: https://huggingface.co/lightx2v/Minimax-h3-Turbo
 
-When a matching file exists the job runs **4 Euler steps with flow shift 6**
+When a matching adapter or merged checkpoint is available the job runs **4 Euler steps with flow shift 6**
 (the distillation recipe) instead of 20 steps with shift 12. Measured on this
 RTX 3060 at 480p / 124 frames (5 s):
 
@@ -124,7 +261,7 @@ Each job result records `num_inference_steps`, `flow_shift`, `speed_lora`,
 Each job runs through one `sd-server.exe` process (`server_port`, default
 8767), started on demand before generation and **stopped as soon as the job
 ends** — success, failure or cancel. That returns GPU VRAM to ~0 and releases
-the ~41 GiB of pinned system RAM, leaving the machine free for other workloads
+the native process's system RAM, leaving the machine free for other workloads
 (an LLM on the second GPU plus system RAM). The FastAPI service itself never
 touches CUDA, so an idle service uses no VRAM.
 
@@ -136,9 +273,8 @@ touches CUDA, so an idle service uses no VRAM.
   `POST /sdcpp/v1/jobs/{id}/cancel` and the server waits for the native job to
   settle before the next queued clip starts.
 - `"keep_warm": true` in `data/config.json` keeps sd-server alive between jobs
-  instead (next clip ~3 min instead of ~13–15 min cold), at the cost of the
-  ~41 GiB RAM staying pinned until `minimax-h3 unload` or `minimax-h3 stop`.
-  Default is `false`.
+  instead. Memory stays available to the native process until
+  `minimax-h3 unload` or `minimax-h3 stop`. Default is `false`.
 - The per-job server log is appended to `data/sd-server.log`.
 
 ## MCP
